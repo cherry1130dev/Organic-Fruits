@@ -32,8 +32,8 @@ document.addEventListener("DOMContentLoaded", () => {
   loadSettings();
   setupEventListeners();
 
-  // Auto-refresh monitor every 3.5 seconds
-  setInterval(loadLatestScan, 3500);
+  // Auto-refresh monitor every 2 seconds for near-real-time ESP32-CAM updates
+  setInterval(loadLatestScan, 2000);
 });
 
 // -----------------------------------------------------------------------------
@@ -142,6 +142,10 @@ async function loadLatestScan() {
       const isInitial = state.currentRecord === null;
       state.currentRecord = data;
       renderMonitorData(data);
+
+      if (!isInitial && state.webcamStream) {
+        showToast("New ESP32-CAM snapshot received — click 'Inspected Photo' to view.", "info");
+      }
 
       if (!isInitial && data.status === "UNSAFE") {
         playAlertTone("unsafe");
@@ -259,8 +263,9 @@ function updateSemiGauge(sensorId, value, maxPpm) {
 
 function updateInspectionImage(record) {
   const previewImg = document.getElementById("preview-img");
-  const rawUrl = record.image_url || "/static/icons/icon-512.png";
-  const heatmapUrl = record.heatmap_url || rawUrl;
+  const cacheBust = record.id ? `?v=${record.id}` : "";
+  const rawUrl = record.image_url ? `${record.image_url}${cacheBust}` : "/static/icons/icon-512.png";
+  const heatmapUrl = record.heatmap_url ? `${record.heatmap_url}${cacheBust}` : rawUrl;
 
   if (state.activeImageView === "heatmap" && record.heatmap_url) {
     previewImg.src = heatmapUrl;

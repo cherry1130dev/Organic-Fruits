@@ -9,23 +9,30 @@
 #define CONFIG_H
 
 // --- WiFi Settings ---
-#define WIFI_SSID         "YOUR_WIFI_SSID"
-#define WIFI_PASSWORD     "YOUR_WIFI_PASSWORD"
+#define WIFI_SSID         "Easitronics"
+#define WIFI_PASSWORD     "123456789"
 #define WIFI_TIMEOUT_MS   15000
 
 // --- Laptop / Flask Backend Server ---
 // Replace with your laptop's local LAN IP (e.g., 192.168.1.150)
-#define SERVER_HOST       "192.168.1.100"
+#define SERVER_HOST       "172.29.97.132"
 #define SERVER_PORT       5000
 #define ANALYZE_ENDPOINT  "/api/analyze"
-#define HTTP_TIMEOUT_MS   12000
+#define HTTP_TIMEOUT_MS   20000
 
-// --- I2C Pins for ADS1115 ---
+// --- I2C Pins for ADS1115 & 16x2 I2C LCD ---
 // CRITICAL: ESP32-CAM ADC2 pins fail when WiFi is active.
 // Using software/hardware I2C on GPIO14 (SDA) and GPIO15 (SCL) bypasses this completely.
 #define I2C_SDA_PIN       14
 #define I2C_SCL_PIN       15
 #define ADS1115_I2C_ADDR  0x48
+
+// --- 16x2 I2C LCD Settings (PCF8574 Backpack) ---
+// Set LCD_I2C_ADDR to 0x00 to auto-detect 0x27 / 0x3F at boot,
+// or set explicitly (e.g. 0x27 or 0x3F).
+#define LCD_I2C_ADDR      0x00
+#define LCD_COLS          16
+#define LCD_ROWS          2
 
 // ADS1115 Input Channels
 #define ADS_CH_MQ2        0 // Analog channel A0: MQ-2

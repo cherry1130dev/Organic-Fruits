@@ -21,6 +21,7 @@
  */
 
 #include "esp_camera.h"
+#include "img_converters.h"
 #include <WiFi.h>
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
@@ -35,10 +36,19 @@
 Adafruit_ADS1115 ads;
 WiFiClient client;
 
+// 16x2 I2C LCD State (PCF8574 backpack: P0=RS, P1=RW, P2=EN, P3=BL, P4..P7=D4..D7)
+uint8_t lcdAddr = 0x27;
+bool lcdAvailable = false;
+const uint8_t LCD_BACKLIGHT_BIT = 0x08;
+const uint8_t LCD_EN_BIT        = 0x04;
+const uint8_t LCD_RS_BIT        = 0x01;
+
 // Multipart boundary
 const char* BOUNDARY = "----ESP32CamPesticideBoundary7MA4YWxkTrZu0gW";
 
 // Function Declarations
+bool initLCD();
+void lcdShow(const String &line1, const String &line2);
 bool initCamera();
 void connectWiFi();
 void warmupSensors();
@@ -56,7 +66,7 @@ void setup() {
   delay(1000);
   Serial.println("\n========================================================");
   Serial.println("   IoT Organic Produce Pesticide Detection System");
-  Serial.println("   Firmware: ESP32-CAM + ADS1115 + MQ2 + MQ135");
+  Serial.println("   Firmware: ESP32-CAM + ADS1115 + LCD + MQ2 + MQ135");
   Serial.println("========================================================");
 
   // Initialize GPIO Actuators
@@ -71,10 +81,19 @@ void setup() {
   Serial.printf("[*] Initializing I2C (SDA=GPIO%d, SCL=GPIO%d)...\n", I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
 
+  // 1b. Initialize 16x2 I2C LCD (auto-detects 0x27 / 0x3F)
+  if (initLCD()) {
+    Serial.printf("[+] I2C LCD initialized at 0x%02X.\n", lcdAddr);
+    lcdShow("AgriShield IoT", "Initializing...");
+  } else {
+    Serial.println("[!] WARNING: No I2C LCD found at 0x27/0x3F. Check SDA/SCL/5V.");
+  }
+
   // 2. Initialize ADS1115 ADC
   Serial.println("[*] Connecting to ADS1115 16-bit ADC...");
   if (!ads.begin(ADS1115_I2C_ADDR, &Wire)) {
     Serial.println("[!] ERROR: ADS1115 not found at 0x48! Check wiring.");
+    lcdShow("ADS1115 Error!", "Check 0x48 Wire");
     // Blink LED error code
     while (1) {
       digitalWrite(LED_ALERT_PIN, HIGH);
@@ -87,10 +106,12 @@ void setup() {
   ads.setGain(GAIN_ONE);
   Serial.println("[+] ADS1115 initialized successfully.");
 
-  // 3. Initialize OV2640 Camera
-  Serial.println("[*] Initializing OV2640 Camera Sensor...");
+  // 3. Initialize Camera Sensor
+  Serial.println("[*] Initializing Camera Sensor...");
+  lcdShow("Init Camera...", "Please wait");
   if (!initCamera()) {
     Serial.println("[!] ERROR: Camera initialization failed!");
+    lcdShow("Camera Error!", "Check Ribbon/PSU");
     while (1) { delay(1000); }
   }
   Serial.println("[+] Camera initialized successfully.");
@@ -102,6 +123,7 @@ void setup() {
   connectWiFi();
 
   Serial.println("\n[+] Setup complete. System ready for produce screening.");
+  lcdShow("System Ready!", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline Mode");
   beep(1000, 150); // Ready chime
 }
 
@@ -112,6 +134,7 @@ void loop() {
 
   if (OPERATION_MODE == MODE_BUTTON) {
     Serial.println("[*] Waiting for push button press to inspect produce...");
+    lcdShow("Press Button to", String("Scan: ") + TARGET_PRODUCE);
     while (digitalRead(BUTTON_TRIGGER_PIN) == HIGH) {
       delay(50);
     }
@@ -131,16 +154,24 @@ void loop() {
 
     // Step 1: Read and average MQ-2 and MQ-135 sensors via ADS1115
     float mq2_mv = 0.0, mq135_mv = 0.0;
+    lcdShow(String("Scan: ") + TARGET_PRODUCE, "Reading Sensors");
     sampleSensors(mq2_mv, mq135_mv);
 
     // Step 2: Capture JPEG photo and POST to Flask ML server
     Serial.println("[*] Capturing image and sending payload to backend...");
+    char sensorLine[17];
+    snprintf(sensorLine, sizeof(sensorLine), "M2:%d M135:%d", (int)mq2_mv, (int)mq135_mv);
+    lcdShow(sensorLine, "Uploading ML...");
     bool success = sendInspectionPayload(mq2_mv, mq135_mv, TARGET_PRODUCE);
 
     if (!success) {
       Serial.println("[!] Retrying transmission in 3 seconds...");
+      lcdShow("Server Retry...", SERVER_HOST);
       delay(3000);
-      sendInspectionPayload(mq2_mv, mq135_mv, TARGET_PRODUCE);
+      success = sendInspectionPayload(mq2_mv, mq135_mv, TARGET_PRODUCE);
+      if (!success) {
+        lcdShow("Upload Failed!", SERVER_HOST);
+      }
     }
 
     // Step 3: Handle cycle delay or deep sleep
@@ -195,13 +226,36 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
     Serial.println("[!] Camera capture failed!");
     return false;
   }
-  Serial.printf("[+] JPEG captured: %u bytes (%dx%d)\n", fb->len, fb->width, fb->height);
+
+  // Ensure JPEG payload (direct hardware JPEG on OV2640, software frame2jpg fallback otherwise)
+  uint8_t *jpg_buf = fb->buf;
+  size_t jpg_len = fb->len;
+  int img_width = fb->width;
+  int img_height = fb->height;
+  bool allocated_jpg = false;
+
+  if (fb->format != PIXFORMAT_JPEG) {
+    jpg_buf = NULL;
+    jpg_len = 0;
+    bool converted = frame2jpg(fb, 80, &jpg_buf, &jpg_len);
+    esp_camera_fb_return(fb);
+    fb = NULL;
+    if (!converted || !jpg_buf) {
+      Serial.println("[!] Software JPEG conversion failed!");
+      if (jpg_buf) free(jpg_buf);
+      return false;
+    }
+    allocated_jpg = true;
+  }
+
+  Serial.printf("[+] JPEG captured: %u bytes (%dx%d)\n", (unsigned int)jpg_len, img_width, img_height);
 
   // Connect to Laptop Flask Server
   Serial.printf("[*] Connecting to http://%s:%d%s...\n", SERVER_HOST, SERVER_PORT, ANALYZE_ENDPOINT);
   if (!client.connect(SERVER_HOST, SERVER_PORT)) {
     Serial.println("[!] Failed to connect to Flask server!");
-    esp_camera_fb_return(fb);
+    if (allocated_jpg && jpg_buf) free(jpg_buf);
+    if (fb) esp_camera_fb_return(fb);
     return false;
   }
 
@@ -226,15 +280,15 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
 
   // Calculate total payload length
   size_t total_length = part_mq2.length() + part_mq135.length() + part_produce.length() +
-                        file_header.length() + fb->len + footer.length();
+                        file_header.length() + jpg_len + footer.length();
 
-  // Send HTTP POST headers
-  client.printf("POST %s HTTP/1.1\r\n", ANALYZE_ENDPOINT);
+  // Send HTTP POST headers (HTTP/1.0 avoids chunked encoding on Flask response)
+  client.printf("POST %s HTTP/1.0\r\n", ANALYZE_ENDPOINT);
   client.printf("Host: %s:%d\r\n", SERVER_HOST, SERVER_PORT);
   client.println("User-Agent: ESP32-CAM-Pesticide-Screen/1.0");
   client.println("Connection: close");
   client.printf("Content-Type: multipart/form-data; boundary=%s\r\n", BOUNDARY);
-  client.printf("Content-Length: %u\r\n\r\n", total_length);
+  client.printf("Content-Length: %u\r\n\r\n", (unsigned int)total_length);
 
   // Send body parts
   client.print(part_mq2);
@@ -243,8 +297,8 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
   client.print(file_header);
 
   // Stream raw image buffer in 1024-byte chunks
-  size_t bytes_remaining = fb->len;
-  uint8_t *fb_ptr = fb->buf;
+  size_t bytes_remaining = jpg_len;
+  uint8_t *fb_ptr = jpg_buf;
   while (bytes_remaining > 0) {
     size_t chunk_size = (bytes_remaining < 1024) ? bytes_remaining : 1024;
     client.write(fb_ptr, chunk_size);
@@ -253,14 +307,21 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
   }
   client.print(footer);
 
-  // Free camera buffer immediately
-  esp_camera_fb_return(fb);
+  // Free JPEG and camera buffers immediately
+  if (allocated_jpg && jpg_buf) {
+    free(jpg_buf);
+    jpg_buf = NULL;
+  }
+  if (fb) {
+    esp_camera_fb_return(fb);
+    fb = NULL;
+  }
   Serial.println("[+] Request sent. Waiting for ML response...");
 
-  // Read response
+  // Wait for first response byte
   unsigned long start_time = millis();
   while (!client.available()) {
-    if (millis() - start_time > HTTP_TIMEOUT_MS) {
+    if (!client.connected() || (millis() - start_time > HTTP_TIMEOUT_MS)) {
       Serial.println("[!] Server response timeout!");
       client.stop();
       return false;
@@ -268,17 +329,21 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
     delay(10);
   }
 
-  // Skip HTTP headers to locate JSON body
+  // Read complete HTTP response and locate JSON body
   bool in_body = false;
   String json_body = "";
-  while (client.available()) {
-    String line = client.readStringUntil('\n');
-    if (!in_body) {
-      if (line == "\r" || line.length() == 0) {
-        in_body = true;
+  while ((client.connected() || client.available()) && (millis() - start_time < HTTP_TIMEOUT_MS)) {
+    if (client.available()) {
+      String line = client.readStringUntil('\n');
+      if (!in_body) {
+        if (line == "\r" || line.length() == 0) {
+          in_body = true;
+        }
+      } else {
+        json_body += line;
       }
     } else {
-      json_body += line;
+      delay(5);
     }
   }
   client.stop();
@@ -287,7 +352,7 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
   Serial.println(json_body);
 
   // Parse JSON response
-  DynamicJsonDocument doc(2048);
+  DynamicJsonDocument doc(3072);
   DeserializationError err = deserializeJson(doc, json_body);
   if (err) {
     Serial.printf("[!] JSON parse error: %s\n", err.c_str());
@@ -305,6 +370,13 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
   Serial.printf("   CONFIDENCE:    %.1f %%\n", confidence);
   Serial.printf("   ACTION:        %s\n", recommendation);
   Serial.println("========================================================");
+
+  // Update 16x2 I2C LCD with verdict & risk score
+  char lcdLine1[17];
+  char lcdLine2[17];
+  snprintf(lcdLine1, sizeof(lcdLine1), "%s: %s", produce.c_str(), status);
+  snprintf(lcdLine2, sizeof(lcdLine2), "Risk:%.1f%% C:%.0f%%", risk_score, confidence);
+  lcdShow(lcdLine1, lcdLine2);
 
   // Actuate local Buzzer + LED
   triggerActuators(String(status), risk_score);
@@ -363,6 +435,9 @@ void warmupSensors() {
   Serial.printf("[*] Sensor heating element warming up (%d seconds)...\n", QUICK_WARMUP_SEC);
   for (int s = QUICK_WARMUP_SEC; s > 0; s--) {
     Serial.printf("    Warmup countdown: %d sec remaining...\r", s);
+    char lcdLine[17];
+    snprintf(lcdLine, sizeof(lcdLine), "MQ Warmup: %2ds", s);
+    lcdShow(lcdLine, "Heating Coils...");
     digitalWrite(LED_ALERT_PIN, (s % 2 == 0) ? HIGH : LOW);
     delay(1000);
   }
@@ -376,6 +451,7 @@ void warmupSensors() {
  */
 void connectWiFi() {
   Serial.printf("[*] Connecting to WiFi SSID: '%s'...", WIFI_SSID);
+  lcdShow("Connecting WiFi", WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -389,17 +465,118 @@ void connectWiFi() {
     Serial.println("\n[+] WiFi Connected!");
     Serial.printf("    Local IP Address: %s\n", WiFi.localIP().toString().c_str());
     Serial.printf("    Target Server:    http://%s:%d\n", SERVER_HOST, SERVER_PORT);
+    lcdShow("WiFi Connected", WiFi.localIP().toString());
   } else {
     Serial.println("\n[!] WiFi connection timed out! Working in offline retry mode.");
+    lcdShow("WiFi Timeout!", "Retrying...");
   }
 }
 
 
 /**
- * Configure AI-Thinker OV2640 camera pins and clock
+ * Built-in PCF8574 I2C 16x2 LCD Driver (no external LCD library required)
+ */
+void lcdWriteExpander(uint8_t data) {
+  Wire.beginTransmission(lcdAddr);
+  Wire.write(data | LCD_BACKLIGHT_BIT);
+  Wire.endTransmission();
+}
+
+void lcdPulseEnable(uint8_t data) {
+  lcdWriteExpander(data | LCD_EN_BIT);
+  delayMicroseconds(2);
+  lcdWriteExpander(data & ~LCD_EN_BIT);
+  delayMicroseconds(50);
+}
+
+void lcdWrite4Bits(uint8_t nibble) {
+  lcdWriteExpander(nibble);
+  lcdPulseEnable(nibble);
+}
+
+void lcdSend(uint8_t value, uint8_t mode) {
+  uint8_t highNib = (value & 0xF0) | mode;
+  uint8_t lowNib  = ((value << 4) & 0xF0) | mode;
+  lcdWrite4Bits(highNib);
+  lcdWrite4Bits(lowNib);
+}
+
+void lcdCommand(uint8_t cmd) {
+  lcdSend(cmd, 0x00);
+}
+
+void lcdSetCursor(uint8_t col, uint8_t row) {
+  const uint8_t row_offsets[] = {0x00, 0x40, 0x14, 0x54};
+  if (row >= LCD_ROWS) row = LCD_ROWS - 1;
+  lcdCommand(0x80 | (col + row_offsets[row]));
+}
+
+void lcdShow(const String &line1, const String &line2) {
+  if (!lcdAvailable) return;
+  String lines[2] = {line1, line2};
+  for (int r = 0; r < 2 && r < LCD_ROWS; r++) {
+    lcdSetCursor(0, r);
+    for (int c = 0; c < LCD_COLS; c++) {
+      char ch = (c < (int)lines[r].length()) ? lines[r][c] : ' ';
+      lcdSend((uint8_t)ch, LCD_RS_BIT);
+    }
+  }
+}
+
+bool initLCD() {
+  uint8_t foundAddr = 0;
+  if (LCD_I2C_ADDR != 0x00) {
+    Wire.beginTransmission(LCD_I2C_ADDR);
+    if (Wire.endTransmission() == 0) {
+      foundAddr = LCD_I2C_ADDR;
+    }
+  } else {
+    const uint8_t candidates[] = {0x27, 0x3F, 0x26, 0x20, 0x38};
+    for (size_t i = 0; i < sizeof(candidates); i++) {
+      Wire.beginTransmission(candidates[i]);
+      if (Wire.endTransmission() == 0) {
+        foundAddr = candidates[i];
+        break;
+      }
+    }
+  }
+
+  if (foundAddr == 0) {
+    lcdAvailable = false;
+    return false;
+  }
+
+  lcdAddr = foundAddr;
+  lcdAvailable = true;
+
+  delay(50);
+  lcdWriteExpander(0x00);
+  delay(10);
+
+  lcdWrite4Bits(0x30);
+  delay(5);
+  lcdWrite4Bits(0x30);
+  delay(1);
+  lcdWrite4Bits(0x30);
+  delay(1);
+  lcdWrite4Bits(0x20);
+  delay(1);
+
+  lcdCommand(0x28); // 4-bit, 2 lines, 5x8 font
+  lcdCommand(0x0C); // Display ON, cursor OFF
+  lcdCommand(0x01); // Clear display
+  delay(3);
+  lcdCommand(0x06); // Increment cursor
+
+  return true;
+}
+
+
+/**
+ * Configure AI-Thinker camera pins and clock (OV2640 JPEG or RHYX-M21-45/GC2145 RGB565)
  */
 bool initCamera() {
-  camera_config_t config;
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
   config.pin_d0 = Y2_GPIO_NUM;
@@ -420,18 +597,40 @@ bool initCamera() {
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
+  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
   // Frame size & quality
   if (psramFound()) {
     config.frame_size = FRAMESIZE_VGA; // 640x480
     config.jpeg_quality = 12;          // 0-63 (lower is higher quality)
     config.fb_count = 2;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
   } else {
     config.frame_size = FRAMESIZE_QVGA; // 320x240
     config.jpeg_quality = 14;
     config.fb_count = 1;
+    config.fb_location = CAMERA_FB_IN_DRAM;
   }
 
   esp_err_t err = esp_camera_init(&config);
-  return (err == ESP_OK);
+  if (err == ESP_ERR_NOT_SUPPORTED) {
+    // Sensors like RHYX-M21-45 (GC2145) lack hardware JPEG and output raw pixels;
+    // fall back to RGB565 + software frame2jpg() compression.
+    Serial.println("[*] Sensor lacks hardware JPEG. Falling back to RGB565 + software JPEG...");
+    config.pixel_format = PIXFORMAT_RGB565;
+    config.frame_size = FRAMESIZE_QVGA;
+    config.fb_count = 1;
+    err = esp_camera_init(&config);
+  }
+
+  if (err != ESP_OK) {
+    Serial.printf("[!] Camera init failed with error 0x%x\n", err);
+    return false;
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (s != NULL) {
+    Serial.printf("[+] Camera sensor PID: 0x%04X\n", s->id.PID);
+  }
+  return true;
 }

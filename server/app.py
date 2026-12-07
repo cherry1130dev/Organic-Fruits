@@ -19,6 +19,7 @@ import time
 import json
 import sqlite3
 import datetime
+import threading
 import yaml
 import requests
 from flask import Flask, request, jsonify, render_template, send_from_directory, current_app
@@ -284,9 +285,9 @@ def analyze_sample():
             ))
             conn.commit()
 
-        # Trigger Telegram Alert if needed
+        # Trigger Telegram Alert asynchronously so ESP32-CAM response never blocks
         if result["status"] in ["UNSAFE", "MODERATE"]:
-            send_telegram_alert(result)
+            threading.Thread(target=send_telegram_alert, args=(result,), daemon=True).start()
 
         return jsonify(result), 200
 
@@ -536,6 +537,9 @@ if __name__ == "__main__":
     host = app_config["server"].get("host", "0.0.0.0")
     port = int(app_config["server"].get("port", 5000))
     debug = bool(app_config["server"].get("debug", False))
+    print("[*] Pre-loading multimodal ML models...")
+    get_predictor()
+    print("[+] ML models ready.")
     print(f"==================================================================")
     print(f"  IoT Pesticide Detection Server running on http://{host}:{port}")
     print(f"  Mobile PWA Dashboard: http://localhost:{port}/")
