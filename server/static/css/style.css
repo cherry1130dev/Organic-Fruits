@@ -687,15 +687,128 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 1rem;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
 }
 
 .image-view-toggle {
   display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
   background: rgba(15, 23, 42, 0.8);
   padding: 3px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-glass);
+}
+
+.esp32-stream-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.55rem 0.75rem;
+  margin-bottom: 0.9rem;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-sm);
+}
+
+.esp32-ip-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  flex: 1;
+  min-width: 220px;
+}
+
+.esp32-status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.esp32-status-dot.online {
+  background: var(--accent-safe);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.7);
+}
+
+.esp32-status-dot.error {
+  background: var(--accent-unsafe);
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.7);
+}
+
+.esp32-ip-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.esp32-ip-input {
+  width: 145px;
+  padding: 0.35rem 0.6rem;
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+}
+
+.esp32-colon {
+  color: var(--text-dim);
+  font-weight: 700;
+}
+
+.esp32-port-input {
+  width: 68px;
+  padding: 0.35rem 0.45rem;
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+  text-align: center;
+}
+
+.esp32-stream-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.btn-compact {
+  padding: 0.38rem 0.8rem;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.esp32-url-link {
+  font-size: 0.74rem;
+  font-family: var(--font-mono);
+  color: #38bdf8;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.esp32-url-link:hover {
+  text-decoration: underline;
+}
+
+.esp32-live-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(16, 185, 129, 0.5);
+  color: #34d399;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.28rem 0.6rem;
+  border-radius: 999px;
+  pointer-events: none;
 }
 
 .toggle-btn {

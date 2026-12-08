@@ -35,6 +35,9 @@
 // Hardware instances
 Adafruit_ADS1115 ads;
 WiFiClient client;
+WiFiServer streamServer(STREAM_PORT);
+SemaphoreHandle_t cameraMutex = NULL;
+bool streamTaskStarted = false;
 
 // 16x2 I2C LCD State (PCF8574 backpack: P0=RS, P1=RW, P2=EN, P3=BL, P4..P7=D4..D7)
 uint8_t lcdAddr = 0x27;
@@ -51,6 +54,11 @@ bool initLCD();
 void lcdShow(const String &line1, const String &line2);
 bool initCamera();
 void connectWiFi();
+void registerESP32Stream();
+void startStreamServer();
+void streamServerTask(void *pvParameters);
+bool captureJpegFrame(camera_fb_t **out_fb, uint8_t **out_buf, size_t *out_len, bool *out_alloc, uint8_t sw_quality, int *out_w, int *out_h);
+void releaseJpegFrame(camera_fb_t *fb, uint8_t *jpg_buf, bool alloc_jpg);
 void warmupSensors();
 void sampleSensors(float &mq2_mv, float &mq135_mv);
 bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce);
@@ -107,6 +115,7 @@ void setup() {
   Serial.println("[+] ADS1115 initialized successfully.");
 
   // 3. Initialize Camera Sensor
+  cameraMutex = xSemaphoreCreateMutex();
   Serial.println("[*] Initializing Camera Sensor...");
   lcdShow("Init Camera...", "Please wait");
   if (!initCamera()) {
@@ -119,8 +128,9 @@ void setup() {
   // 4. Sensor Warm-up Countdown
   warmupSensors();
 
-  // 5. Connect to WiFi Network
+  // 5. Connect to WiFi Network & Start Live MJPEG Stream Server
   connectWiFi();
+  startStreamServer();
 
   Serial.println("\n[+] Setup complete. System ready for produce screening.");
   lcdShow("System Ready!", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline Mode");
@@ -220,44 +230,28 @@ void sampleSensors(float &mq2_mv, float &mq135_mv) {
  * Capture camera frame and send multipart/form-data POST request
  */
 bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) {
-  // Capture picture
-  camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) {
-    Serial.println("[!] Camera capture failed!");
-    return false;
-  }
-
-  // Ensure JPEG payload (direct hardware JPEG on OV2640, software frame2jpg fallback otherwise)
-  uint8_t *jpg_buf = fb->buf;
-  size_t jpg_len = fb->len;
-  int img_width = fb->width;
-  int img_height = fb->height;
-  bool allocated_jpg = false;
-
-  if (fb->format != PIXFORMAT_JPEG) {
-    jpg_buf = NULL;
-    jpg_len = 0;
-    bool converted = frame2jpg(fb, 80, &jpg_buf, &jpg_len);
-    esp_camera_fb_return(fb);
-    fb = NULL;
-    if (!converted || !jpg_buf) {
-      Serial.println("[!] Software JPEG conversion failed!");
-      if (jpg_buf) free(jpg_buf);
-      return false;
-    }
-    allocated_jpg = true;
-  }
-
-  Serial.printf("[+] JPEG captured: %u bytes (%dx%d)\n", (unsigned int)jpg_len, img_width, img_height);
-
-  // Connect to Laptop Flask Server
+  // Connect to Laptop Flask Server first so camera mutex is never held during TCP connect
   Serial.printf("[*] Connecting to http://%s:%d%s...\n", SERVER_HOST, SERVER_PORT, ANALYZE_ENDPOINT);
   if (!client.connect(SERVER_HOST, SERVER_PORT)) {
     Serial.println("[!] Failed to connect to Flask server!");
-    if (allocated_jpg && jpg_buf) free(jpg_buf);
-    if (fb) esp_camera_fb_return(fb);
     return false;
   }
+
+  // Capture JPEG picture safely under camera mutex
+  camera_fb_t *fb = NULL;
+  uint8_t *jpg_buf = NULL;
+  size_t jpg_len = 0;
+  int img_width = 0;
+  int img_height = 0;
+  bool allocated_jpg = false;
+
+  if (!captureJpegFrame(&fb, &jpg_buf, &jpg_len, &allocated_jpg, 80, &img_width, &img_height)) {
+    Serial.println("[!] Camera capture/JPEG conversion failed!");
+    client.stop();
+    return false;
+  }
+
+  Serial.printf("[+] JPEG captured: %u bytes (%dx%d)\n", (unsigned int)jpg_len, img_width, img_height);
 
   // Build form fields
   String part_mq2 = String("--") + BOUNDARY + "\r\n" +
@@ -272,6 +266,14 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
                         "Content-Disposition: form-data; name=\"produce_type\"\r\n\r\n" +
                         produce + "\r\n";
 
+  String part_ip = String("--") + BOUNDARY + "\r\n" +
+                   "Content-Disposition: form-data; name=\"esp32_ip\"\r\n\r\n" +
+                   WiFi.localIP().toString() + "\r\n";
+
+  String part_port = String("--") + BOUNDARY + "\r\n" +
+                     "Content-Disposition: form-data; name=\"stream_port\"\r\n\r\n" +
+                     String(STREAM_PORT) + "\r\n";
+
   String file_header = String("--") + BOUNDARY + "\r\n" +
                        "Content-Disposition: form-data; name=\"image\"; filename=\"esp32_scan.jpg\"\r\n" +
                        "Content-Type: image/jpeg\r\n\r\n";
@@ -280,6 +282,7 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
 
   // Calculate total payload length
   size_t total_length = part_mq2.length() + part_mq135.length() + part_produce.length() +
+                        part_ip.length() + part_port.length() +
                         file_header.length() + jpg_len + footer.length();
 
   // Send HTTP POST headers (HTTP/1.0 avoids chunked encoding on Flask response)
@@ -294,6 +297,8 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
   client.print(part_mq2);
   client.print(part_mq135);
   client.print(part_produce);
+  client.print(part_ip);
+  client.print(part_port);
   client.print(file_header);
 
   // Stream raw image buffer in 1024-byte chunks
@@ -308,14 +313,9 @@ bool sendInspectionPayload(float mq2_mv, float mq135_mv, const String &produce) 
   client.print(footer);
 
   // Free JPEG and camera buffers immediately
-  if (allocated_jpg && jpg_buf) {
-    free(jpg_buf);
-    jpg_buf = NULL;
-  }
-  if (fb) {
-    esp_camera_fb_return(fb);
-    fb = NULL;
-  }
+  releaseJpegFrame(fb, jpg_buf, allocated_jpg);
+  fb = NULL;
+  jpg_buf = NULL;
   Serial.println("[+] Request sent. Waiting for ML response...");
 
   // Wait for first response byte
@@ -465,10 +465,219 @@ void connectWiFi() {
     Serial.println("\n[+] WiFi Connected!");
     Serial.printf("    Local IP Address: %s\n", WiFi.localIP().toString().c_str());
     Serial.printf("    Target Server:    http://%s:%d\n", SERVER_HOST, SERVER_PORT);
+    Serial.printf("    ESP32 Stream URL: http://%s:%d/stream\n", WiFi.localIP().toString().c_str(), STREAM_PORT);
     lcdShow("WiFi Connected", WiFi.localIP().toString());
+    registerESP32Stream();
   } else {
     Serial.println("\n[!] WiFi connection timed out! Working in offline retry mode.");
     lcdShow("WiFi Timeout!", "Retrying...");
+  }
+}
+
+
+/**
+ * Notify Flask backend of this ESP32-CAM's IP & stream port on connect
+ */
+void registerESP32Stream() {
+  WiFiClient regClient;
+  if (!regClient.connect(SERVER_HOST, SERVER_PORT)) {
+    return;
+  }
+  String payload = String("{\"esp32_ip\":\"") + WiFi.localIP().toString() +
+                   String("\",\"stream_port\":") + String(STREAM_PORT) + String("}");
+  regClient.printf("POST %s HTTP/1.0\r\n", REGISTER_ENDPOINT);
+  regClient.printf("Host: %s:%d\r\n", SERVER_HOST, SERVER_PORT);
+  regClient.println("Content-Type: application/json");
+  regClient.println("Connection: close");
+  regClient.printf("Content-Length: %u\r\n\r\n", (unsigned int)payload.length());
+  regClient.print(payload);
+  delay(20);
+  regClient.stop();
+}
+
+
+/**
+ * Thread-safe camera capture helper (supports native JPEG and RHYX-M21-45 RGB565 -> JPEG)
+ */
+bool captureJpegFrame(camera_fb_t **out_fb, uint8_t **out_buf, size_t *out_len, bool *out_alloc, uint8_t sw_quality, int *out_w, int *out_h) {
+  *out_fb = NULL;
+  *out_buf = NULL;
+  *out_len = 0;
+  *out_alloc = false;
+
+  if (cameraMutex != NULL) {
+    if (xSemaphoreTake(cameraMutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
+      return false;
+    }
+  }
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    if (cameraMutex != NULL) xSemaphoreGive(cameraMutex);
+    return false;
+  }
+
+  if (out_w) *out_w = fb->width;
+  if (out_h) *out_h = fb->height;
+
+  if (fb->format == PIXFORMAT_JPEG) {
+    *out_fb = fb;
+    *out_buf = fb->buf;
+    *out_len = fb->len;
+    *out_alloc = false;
+    return true;
+  }
+
+  uint8_t *jpg_buf = NULL;
+  size_t jpg_len = 0;
+  bool converted = frame2jpg(fb, sw_quality, &jpg_buf, &jpg_len);
+  esp_camera_fb_return(fb);
+  if (cameraMutex != NULL) xSemaphoreGive(cameraMutex);
+
+  if (!converted || !jpg_buf) {
+    if (jpg_buf) free(jpg_buf);
+    return false;
+  }
+
+  *out_fb = NULL;
+  *out_buf = jpg_buf;
+  *out_len = jpg_len;
+  *out_alloc = true;
+  return true;
+}
+
+void releaseJpegFrame(camera_fb_t *fb, uint8_t *jpg_buf, bool alloc_jpg) {
+  if (alloc_jpg && jpg_buf) {
+    free(jpg_buf);
+  }
+  if (fb) {
+    esp_camera_fb_return(fb);
+    if (cameraMutex != NULL) xSemaphoreGive(cameraMutex);
+  }
+}
+
+
+/**
+ * Start background MJPEG live stream HTTP server on STREAM_PORT (port 81)
+ */
+void startStreamServer() {
+  if (streamTaskStarted) return;
+  streamServer.begin();
+  streamTaskStarted = true;
+  xTaskCreatePinnedToCore(streamServerTask, "ESP32StreamTask", 8192, NULL, 1, NULL, 1);
+  Serial.printf("[+] Live MJPEG stream server listening on port %d (/stream, /capture)\n", STREAM_PORT);
+}
+
+
+void streamServerTask(void *pvParameters) {
+  (void)pvParameters;
+  WiFiClient activeStreamClient;
+  unsigned long lastFrameMs = 0;
+
+  for (;;) {
+    WiFiClient newClient = streamServer.accept();
+    if (newClient) {
+      String reqLine = "";
+      unsigned long reqWaitStart = millis();
+      while (newClient.connected() && !newClient.available() && (millis() - reqWaitStart < 1000)) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+      if (newClient.available()) {
+        reqLine = newClient.readStringUntil('\n');
+        unsigned long drainStart = millis();
+        while (newClient.available() && (millis() - drainStart < 200)) {
+          String h = newClient.readStringUntil('\n');
+          if (h == "\r" || h.length() == 0) break;
+        }
+      }
+
+      if (reqLine.indexOf("GET /capture") >= 0) {
+        uint8_t *jpg_buf = NULL;
+        size_t jpg_len = 0;
+        bool alloc_jpg = false;
+        camera_fb_t *fb = NULL;
+        if (captureJpegFrame(&fb, &jpg_buf, &jpg_len, &alloc_jpg, 75, NULL, NULL)) {
+          newClient.println("HTTP/1.1 200 OK");
+          newClient.println("Content-Type: image/jpeg");
+          newClient.println("Access-Control-Allow-Origin: *");
+          newClient.println("Cache-Control: no-store");
+          newClient.printf("Content-Length: %u\r\n", (unsigned int)jpg_len);
+          newClient.println("Connection: close");
+          newClient.println();
+          size_t rem = jpg_len;
+          uint8_t *ptr = jpg_buf;
+          while (rem > 0 && newClient.connected()) {
+            size_t chunk = (rem < 1024) ? rem : 1024;
+            size_t w = newClient.write(ptr, chunk);
+            if (w == 0) break;
+            ptr += w;
+            rem -= w;
+          }
+          releaseJpegFrame(fb, jpg_buf, alloc_jpg);
+        } else {
+          newClient.println("HTTP/1.1 503 Service Unavailable");
+          newClient.println("Access-Control-Allow-Origin: *");
+          newClient.println("Connection: close\r\n");
+        }
+        newClient.stop();
+      } else if (reqLine.indexOf("GET /stream") >= 0 || reqLine.indexOf("GET / ") >= 0) {
+        if (activeStreamClient && activeStreamClient.connected()) {
+          activeStreamClient.stop();
+        }
+        activeStreamClient = newClient;
+        activeStreamClient.println("HTTP/1.1 200 OK");
+        activeStreamClient.println("Content-Type: multipart/x-mixed-replace; boundary=frame");
+        activeStreamClient.println("Access-Control-Allow-Origin: *");
+        activeStreamClient.println("Cache-Control: no-store, no-cache, must-revalidate");
+        activeStreamClient.println("Connection: close");
+        activeStreamClient.println();
+      } else {
+        newClient.println("HTTP/1.1 404 Not Found");
+        newClient.println("Access-Control-Allow-Origin: *");
+        newClient.println("Connection: close\r\n");
+        newClient.stop();
+      }
+    }
+
+    if (activeStreamClient && activeStreamClient.connected()) {
+      unsigned long now = millis();
+      if (now - lastFrameMs >= 80) {
+        lastFrameMs = now;
+        uint8_t *jpg_buf = NULL;
+        size_t jpg_len = 0;
+        bool alloc_jpg = false;
+        camera_fb_t *fb = NULL;
+
+        if (captureJpegFrame(&fb, &jpg_buf, &jpg_len, &alloc_jpg, 65, NULL, NULL)) {
+          activeStreamClient.print("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ");
+          activeStreamClient.print((unsigned int)jpg_len);
+          activeStreamClient.print("\r\n\r\n");
+
+          size_t rem = jpg_len;
+          uint8_t *ptr = jpg_buf;
+          while (rem > 0 && activeStreamClient.connected()) {
+            size_t chunk = (rem < 1024) ? rem : 1024;
+            size_t w = activeStreamClient.write(ptr, chunk);
+            if (w == 0) {
+              activeStreamClient.stop();
+              break;
+            }
+            ptr += w;
+            rem -= w;
+          }
+          if (activeStreamClient.connected()) {
+            activeStreamClient.print("\r\n");
+          }
+          releaseJpegFrame(fb, jpg_buf, alloc_jpg);
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(15));
+    } else {
+      if (activeStreamClient) {
+        activeStreamClient.stop();
+      }
+      vTaskDelay(pdMS_TO_TICKS(40));
+    }
   }
 }
 

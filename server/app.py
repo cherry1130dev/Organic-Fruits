@@ -57,6 +57,47 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 DB_PATH = os.path.join(SERVER_DIR, app_config["database"].get("sqlite_path", "data/pesticide_history.db"))
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
+# Runtime tracking for ESP32-CAM IP & Live MJPEG stream
+_esp32_cfg = app_config.get("esp32_cam", {})
+esp32_stream_state = {
+    "ip": str(_esp32_cfg.get("ip", "")).strip(),
+    "stream_port": int(_esp32_cfg.get("stream_port", 81)),
+    "last_seen": None
+}
+
+
+def update_esp32_cam_config(ip_addr, stream_port=None, persist=True):
+    """Store ESP32-CAM IP/port in memory and optionally persist to config.yaml."""
+    clean_ip = str(ip_addr or "").strip()
+    port_val = int(stream_port) if stream_port else esp32_stream_state["stream_port"]
+    changed = (clean_ip != esp32_stream_state["ip"]) or (port_val != esp32_stream_state["stream_port"])
+    esp32_stream_state["ip"] = clean_ip
+    esp32_stream_state["stream_port"] = port_val
+    esp32_stream_state["last_seen"] = datetime.datetime.now().isoformat()
+
+    if persist and changed:
+        cfg = load_app_config()
+        cfg.setdefault("esp32_cam", {})
+        cfg["esp32_cam"]["ip"] = clean_ip
+        cfg["esp32_cam"]["stream_port"] = port_val
+        with open(CONFIG_PATH, "w") as f:
+            yaml.safe_dump(cfg, f, default_flow_style=False)
+
+
+def get_esp32_stream_info():
+    """Build ESP32-CAM stream status payload."""
+    ip_val = esp32_stream_state.get("ip", "")
+    port_val = esp32_stream_state.get("stream_port", 81)
+    stream_url = f"http://{ip_val}:{port_val}/stream" if ip_val else ""
+    capture_url = f"http://{ip_val}:{port_val}/capture" if ip_val else ""
+    return {
+        "ip": ip_val,
+        "stream_port": port_val,
+        "stream_url": stream_url,
+        "capture_url": capture_url,
+        "last_seen": esp32_stream_state.get("last_seen")
+    }
+
 
 # ----------------------------------------------------------------------
 # Database Initialization & Helpers
@@ -188,6 +229,15 @@ def analyze_sample():
         mq2_val = request.form.get("mq2_raw", request.form.get("mq2_ppm", 1.0))
         mq135_val = request.form.get("mq135_raw", request.form.get("mq135_ppm", 1.8))
         produce_type = request.form.get("produce_type", "Apple").strip().lower()
+
+        # Auto-register ESP32-CAM stream IP if provided by device
+        esp32_ip = request.form.get("esp32_ip", "").strip()
+        if esp32_ip:
+            stream_port = request.form.get("stream_port", 81)
+            try:
+                update_esp32_cam_config(esp32_ip, int(stream_port))
+            except (TypeError, ValueError):
+                update_esp32_cam_config(esp32_ip)
 
         # Handle image file
         image_file = request.files.get("image")
@@ -506,6 +556,46 @@ def test_telegram_endpoint():
     }
     success, msg = send_telegram_alert(sample_verdict)
     return jsonify({"success": success, "message": msg}), (200 if success else 400)
+
+
+@app.route("/api/esp32/register", methods=["POST"])
+def register_esp32():
+    """Endpoint called by ESP32-CAM on boot to announce its LAN IP and MJPEG stream port."""
+    data = request.get_json(silent=True) or request.form or {}
+    ip_addr = str(data.get("esp32_ip") or request.remote_addr or "").strip()
+    stream_port = data.get("stream_port", 81)
+    try:
+        stream_port = int(stream_port)
+    except (TypeError, ValueError):
+        stream_port = 81
+
+    if ip_addr:
+        update_esp32_cam_config(ip_addr, stream_port)
+    return jsonify({"success": True, **get_esp32_stream_info()}), 200
+
+
+@app.route("/api/esp32/status", methods=["GET"])
+def esp32_status():
+    """Return currently known ESP32-CAM IP address and stream URL."""
+    return jsonify(get_esp32_stream_info()), 200
+
+
+@app.route("/api/esp32/config", methods=["POST"])
+def save_esp32_config():
+    """Manually set or update ESP32-CAM IP address and stream port from the dashboard."""
+    data = request.get_json(silent=True) or {}
+    ip_addr = str(data.get("ip", "")).strip()
+    stream_port = data.get("stream_port", 81)
+    try:
+        stream_port = int(stream_port)
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "Invalid stream port"}), 400
+
+    if stream_port < 1 or stream_port > 65535:
+        return jsonify({"success": False, "message": "Port must be between 1 and 65535"}), 400
+
+    update_esp32_cam_config(ip_addr, stream_port)
+    return jsonify({"success": True, **get_esp32_stream_info()}), 200
 
 
 @app.route("/api/images/<path:filename>")

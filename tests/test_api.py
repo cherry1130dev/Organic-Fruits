@@ -146,6 +146,29 @@ class TestPesticideApi(unittest.TestCase):
         updated = json.loads(post_res.data)
         self.assertEqual(updated["config"]["thresholds"]["safe_max_risk"], 36.0)
 
+    def test_09_esp32_stream_endpoints(self):
+        """Verify /api/esp32/register, /api/esp32/status, and /api/esp32/config."""
+        orig = json.loads(self.client.get("/api/esp32/status").data)
+        try:
+            reg = self.client.post("/api/esp32/register", json={"esp32_ip": "172.29.97.205", "stream_port": 81})
+            self.assertEqual(reg.status_code, 200)
+            reg_data = json.loads(reg.data)
+            self.assertEqual(reg_data["stream_url"], "http://172.29.97.205:81/stream")
+
+            status = json.loads(self.client.get("/api/esp32/status").data)
+            self.assertEqual(status["ip"], "172.29.97.205")
+            self.assertEqual(status["stream_port"], 81)
+
+            cfg = self.client.post("/api/esp32/config", json={"ip": "192.168.1.77", "stream_port": 8081})
+            self.assertEqual(cfg.status_code, 200)
+            cfg_data = json.loads(cfg.data)
+            self.assertEqual(cfg_data["stream_url"], "http://192.168.1.77:8081/stream")
+        finally:
+            self.client.post("/api/esp32/config", json={
+                "ip": orig.get("ip", ""),
+                "stream_port": orig.get("stream_port", 81)
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

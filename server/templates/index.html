@@ -274,14 +274,37 @@
               
               <!-- Toggle buttons -->
               <div class="image-view-toggle">
+                <button id="btn-view-esp32" class="toggle-btn">📡 ESP32-CAM Live</button>
                 <button id="btn-view-webcam" class="toggle-btn">💻 Laptop Camera</button>
                 <button id="btn-view-raw" class="toggle-btn active">Inspected Photo</button>
                 <button id="btn-view-heatmap" class="toggle-btn">AI Residue Heatmap</button>
               </div>
             </div>
 
+            <!-- ESP32-CAM Stream IP Bar -->
+            <div class="esp32-stream-bar">
+              <div class="esp32-ip-group">
+                <span class="esp32-status-dot" id="esp32-stream-dot" title="ESP32-CAM Stream Status"></span>
+                <label for="esp32-ip-input" class="esp32-ip-label">ESP32-CAM IP:</label>
+                <input type="text" id="esp32-ip-input" class="custom-input esp32-ip-input" placeholder="e.g. 172.29.97.xxx" autocomplete="off">
+                <span class="esp32-colon">:</span>
+                <input type="number" id="esp32-port-input" class="custom-input esp32-port-input" value="81" min="1" max="65535" title="Stream Port">
+              </div>
+              <div class="esp32-stream-actions">
+                <button id="btn-connect-esp32" class="btn-secondary btn-compact" type="button">▶ Start Stream</button>
+                <a id="esp32-direct-link" href="#" target="_blank" rel="noopener" class="esp32-url-link" style="display: none;">Open Stream ↗</a>
+              </div>
+            </div>
+
             <!-- Image Frame -->
             <div class="image-display-frame" id="camera-frame-container">
+              <!-- Live ESP32-CAM MJPEG Stream -->
+              <img id="esp32-stream-img" alt="ESP32-CAM Live Stream" class="preview-img" style="display: none; width: 100%; height: 100%; object-fit: contain;">
+              <div id="esp32-live-badge" class="esp32-live-badge" style="display: none;">
+                <span class="pulse-dot"></span>
+                <span id="esp32-live-badge-text">LIVE ESP32-CAM</span>
+              </div>
+
               <!-- Live Webcam Video Stream -->
               <video id="webcam-feed" autoplay playsinline style="display: none; width: 100%; height: 100%; object-fit: cover;"></video>
               

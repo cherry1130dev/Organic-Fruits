@@ -19,7 +19,10 @@ const state = {
   historyData: [],
   config: null,
   historyChart: null,
-  activeImageView: "raw", // "raw" or "heatmap"
+  activeImageView: "raw", // "raw", "heatmap", "webcam", or "esp32"
+  esp32Streaming: false,
+  esp32Ip: "",
+  esp32Port: 81,
   lastAlertId: null
 };
 
@@ -29,11 +32,15 @@ document.addEventListener("DOMContentLoaded", () => {
   initNavigation();
   initGaugeElements();
   loadLatestScan();
+  loadEsp32Config();
   loadSettings();
   setupEventListeners();
 
   // Auto-refresh monitor every 2 seconds for near-real-time ESP32-CAM updates
-  setInterval(loadLatestScan, 2000);
+  setInterval(() => {
+    loadLatestScan();
+    loadEsp32Config();
+  }, 2000);
 });
 
 // -----------------------------------------------------------------------------
@@ -589,9 +596,167 @@ async function triggerSimulatedScan() {
 }
 
 // -----------------------------------------------------------------------------
-// 8. Laptop Webcam Controller (In-Browser Capture)
+// 8. ESP32-CAM Live Stream & Laptop Webcam Controllers
 // -----------------------------------------------------------------------------
+function setActiveViewToggle(activeId) {
+  ["btn-view-esp32", "btn-view-webcam", "btn-view-raw", "btn-view-heatmap"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("active", id === activeId);
+  });
+}
+
+function parseEsp32Endpoint(rawIp, rawPort) {
+  let clean = (rawIp || "").trim();
+  let port = parseInt(rawPort, 10) || 81;
+
+  if (clean.startsWith("http://")) clean = clean.slice(7);
+  if (clean.startsWith("https://")) clean = clean.slice(8);
+  const slashIdx = clean.indexOf("/");
+  if (slashIdx !== -1) clean = clean.slice(0, slashIdx);
+
+  const colonIdx = clean.indexOf(":");
+  if (colonIdx !== -1) {
+    const parsedPort = parseInt(clean.slice(colonIdx + 1), 10);
+    if (parsedPort >= 1 && parsedPort <= 65535) port = parsedPort;
+    clean = clean.slice(0, colonIdx);
+  }
+  return { ip: clean, port };
+}
+
+function updateEsp32LinkUI(ip, port) {
+  const link = document.getElementById("esp32-direct-link");
+  if (!link) return;
+  if (ip) {
+    const url = `http://${ip}:${port}/stream`;
+    link.href = url;
+    link.textContent = `${ip}:${port}/stream ↗`;
+    link.style.display = "inline-block";
+  } else {
+    link.style.display = "none";
+  }
+}
+
+async function loadEsp32Config() {
+  try {
+    const res = await fetch("/api/esp32/status");
+    if (!res.ok) return;
+    const data = await res.json();
+    const ipInput = document.getElementById("esp32-ip-input");
+    const portInput = document.getElementById("esp32-port-input");
+    if (!ipInput || !portInput) return;
+
+    const serverIp = (data.ip || "").trim();
+    const serverPort = data.stream_port || 81;
+    const fallbackIp = localStorage.getItem("esp32_cam_ip") || "";
+    const resolvedIp = serverIp || fallbackIp;
+
+    if (resolvedIp && document.activeElement !== ipInput && !ipInput.value.trim()) {
+      ipInput.value = resolvedIp;
+    } else if (serverIp && document.activeElement !== ipInput && serverIp !== state.esp32Ip) {
+      ipInput.value = serverIp;
+    }
+    if (document.activeElement !== portInput && serverPort) {
+      portInput.value = serverPort;
+    }
+
+    if (resolvedIp) {
+      state.esp32Ip = resolvedIp;
+      state.esp32Port = serverPort;
+      updateEsp32LinkUI(resolvedIp, serverPort);
+    }
+  } catch (err) {
+    console.error("Error fetching ESP32-CAM status:", err);
+  }
+}
+
+async function startEsp32Stream() {
+  const ipInput = document.getElementById("esp32-ip-input");
+  const portInput = document.getElementById("esp32-port-input");
+  const streamImg = document.getElementById("esp32-stream-img");
+  const previewImg = document.getElementById("preview-img");
+  const legend = document.getElementById("heatmap-legend");
+  const liveBadge = document.getElementById("esp32-live-badge");
+  const badgeText = document.getElementById("esp32-live-badge-text");
+  const dot = document.getElementById("esp32-stream-dot");
+  const connectBtn = document.getElementById("btn-connect-esp32");
+
+  const { ip, port } = parseEsp32Endpoint(ipInput ? ipInput.value : "", portInput ? portInput.value : 81);
+  if (!ip) {
+    showToast("Enter your ESP32-CAM IP address (shown on LCD or Serial Monitor).", "warning");
+    if (ipInput) ipInput.focus();
+    setActiveViewToggle(state.activeImageView === "heatmap" ? "btn-view-heatmap" : "btn-view-raw");
+    return;
+  }
+
+  if (ipInput) ipInput.value = ip;
+  if (portInput) portInput.value = port;
+  state.esp32Ip = ip;
+  state.esp32Port = port;
+  localStorage.setItem("esp32_cam_ip", ip);
+  updateEsp32LinkUI(ip, port);
+
+  // Persist ESP32 IP in backend config
+  fetch("/api/esp32/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ip, stream_port: port })
+  }).catch(() => {});
+
+  stopWebcam();
+  state.activeImageView = "esp32";
+  state.esp32Streaming = true;
+  setActiveViewToggle("btn-view-esp32");
+
+  if (previewImg) previewImg.style.display = "none";
+  if (legend) legend.style.display = "none";
+  if (dot) dot.className = "esp32-status-dot";
+  if (connectBtn) connectBtn.textContent = "⏹ Stop Stream";
+
+  const streamUrl = `http://${ip}:${port}/stream?t=${Date.now()}`;
+  streamImg.onload = () => {
+    if (!state.esp32Streaming) return;
+    if (dot) dot.className = "esp32-status-dot online";
+    if (badgeText) badgeText.textContent = `LIVE · ${ip}:${port}`;
+    if (liveBadge) liveBadge.style.display = "inline-flex";
+  };
+  streamImg.onerror = () => {
+    if (!state.esp32Streaming) return;
+    if (dot) dot.className = "esp32-status-dot error";
+    if (liveBadge) liveBadge.style.display = "none";
+    showToast(`Cannot reach ESP32-CAM stream at http://${ip}:${port}/stream`, "danger");
+  };
+
+  streamImg.style.display = "block";
+  streamImg.src = streamUrl;
+  if (badgeText) badgeText.textContent = `CONNECTING · ${ip}:${port}`;
+  if (liveBadge) liveBadge.style.display = "inline-flex";
+  showToast(`Connecting to ESP32-CAM stream (${ip}:${port})...`, "info");
+}
+
+function stopEsp32Stream() {
+  state.esp32Streaming = false;
+  const streamImg = document.getElementById("esp32-stream-img");
+  const previewImg = document.getElementById("preview-img");
+  const legend = document.getElementById("heatmap-legend");
+  const liveBadge = document.getElementById("esp32-live-badge");
+  const connectBtn = document.getElementById("btn-connect-esp32");
+  const dot = document.getElementById("esp32-stream-dot");
+
+  if (streamImg) {
+    streamImg.onload = null;
+    streamImg.onerror = null;
+    streamImg.removeAttribute("src");
+    streamImg.style.display = "none";
+  }
+  if (liveBadge) liveBadge.style.display = "none";
+  if (previewImg) previewImg.style.display = "block";
+  if (legend) legend.style.display = "flex";
+  if (connectBtn) connectBtn.textContent = "▶ Start Stream";
+  if (dot) dot.className = "esp32-status-dot";
+}
+
 async function startWebcam() {
+  stopEsp32Stream();
   const video = document.getElementById("webcam-feed");
   const previewImg = document.getElementById("preview-img");
   const reticle = document.getElementById("webcam-reticle");
@@ -602,6 +767,7 @@ async function startWebcam() {
       video: { width: { ideal: 640 }, height: { ideal: 480 } }
     });
     state.webcamStream = stream;
+    state.activeImageView = "webcam";
     video.srcObject = stream;
     video.style.display = "block";
     previewImg.style.display = "none";
@@ -625,9 +791,11 @@ function stopWebcam() {
   const legend = document.getElementById("heatmap-legend");
 
   video.style.display = "none";
-  previewImg.style.display = "block";
+  if (!state.esp32Streaming) {
+    previewImg.style.display = "block";
+    if (legend) legend.style.display = "flex";
+  }
   if (reticle) reticle.style.display = "none";
-  if (legend) legend.style.display = "flex";
 }
 
 async function captureWebcamAndAnalyze() {
@@ -638,9 +806,7 @@ async function captureWebcamAndAnalyze() {
   // If webcam is not running, activate it first
   if (!state.webcamStream) {
     await startWebcam();
-    document.getElementById("btn-view-webcam").classList.add("active");
-    document.getElementById("btn-view-raw").classList.remove("active");
-    document.getElementById("btn-view-heatmap").classList.remove("active");
+    setActiveViewToggle("btn-view-webcam");
     snapBtn.innerHTML = `<span class="pulse-dot"></span> Snap Produce Now!`;
     return;
   }
@@ -692,9 +858,7 @@ async function captureWebcamAndAnalyze() {
 
         // Switch to Inspected Photo / Heatmap view so user sees analysis
         stopWebcam();
-        document.getElementById("btn-view-raw").classList.add("active");
-        document.getElementById("btn-view-webcam").classList.remove("active");
-        document.getElementById("btn-view-heatmap").classList.remove("active");
+        setActiveViewToggle("btn-view-raw");
         state.activeImageView = "raw";
         updateInspectionImage(result);
 
@@ -719,34 +883,61 @@ async function captureWebcamAndAnalyze() {
 // -----------------------------------------------------------------------------
 function setupEventListeners() {
   // Image Toggle Buttons
+  const btnEsp32 = document.getElementById("btn-view-esp32");
+  const btnConnectEsp32 = document.getElementById("btn-connect-esp32");
+  const esp32IpInput = document.getElementById("esp32-ip-input");
   const btnWebcam = document.getElementById("btn-view-webcam");
   const btnRaw = document.getElementById("btn-view-raw");
   const btnHeatmap = document.getElementById("btn-view-heatmap");
 
+  if (btnEsp32) {
+    btnEsp32.addEventListener("click", () => {
+      startEsp32Stream();
+    });
+  }
+
+  if (btnConnectEsp32) {
+    btnConnectEsp32.addEventListener("click", () => {
+      if (state.esp32Streaming) {
+        stopEsp32Stream();
+        state.activeImageView = "raw";
+        setActiveViewToggle("btn-view-raw");
+        if (state.currentRecord) updateInspectionImage(state.currentRecord);
+      } else {
+        startEsp32Stream();
+      }
+    });
+  }
+
+  if (esp32IpInput) {
+    esp32IpInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        startEsp32Stream();
+      }
+    });
+  }
+
   if (btnWebcam) {
     btnWebcam.addEventListener("click", () => {
-      btnWebcam.classList.add("active");
-      btnRaw.classList.remove("active");
-      btnHeatmap.classList.remove("active");
+      setActiveViewToggle("btn-view-webcam");
       startWebcam();
     });
   }
 
   btnRaw.addEventListener("click", () => {
+    stopEsp32Stream();
     stopWebcam();
     state.activeImageView = "raw";
-    btnRaw.classList.add("active");
-    if (btnWebcam) btnWebcam.classList.remove("active");
-    btnHeatmap.classList.remove("active");
+    setActiveViewToggle("btn-view-raw");
     if (state.currentRecord) updateInspectionImage(state.currentRecord);
   });
 
   btnHeatmap.addEventListener("click", () => {
+    stopEsp32Stream();
     stopWebcam();
     state.activeImageView = "heatmap";
-    btnHeatmap.classList.add("active");
-    if (btnWebcam) btnWebcam.classList.remove("active");
-    btnRaw.classList.remove("active");
+    setActiveViewToggle("btn-view-heatmap");
     if (state.currentRecord) updateInspectionImage(state.currentRecord);
   });
 

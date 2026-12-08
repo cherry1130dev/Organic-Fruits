@@ -14,6 +14,9 @@ database:
     enabled: false
   sqlite_path: data/pesticide_history.db
   type: sqlite
+esp32_cam:
+  ip: ''
+  stream_port: 81
 ml:
   image_model_file: image_model.pkl
   label_encoder_file: label_encoder.pkl
