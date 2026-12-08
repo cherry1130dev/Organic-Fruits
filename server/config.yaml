@@ -15,8 +15,11 @@ database:
   sqlite_path: data/pesticide_history.db
   type: sqlite
 esp32_cam:
-  ip: ''
+  ip: 172.29.97.191
   stream_port: 81
+esp8266:
+  ip: 172.29.97.213
+  port: 80
 ml:
   image_model_file: image_model.pkl
   label_encoder_file: label_encoder.pkl

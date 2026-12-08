@@ -169,6 +169,58 @@ class TestPesticideApi(unittest.TestCase):
                 "stream_port": orig.get("stream_port", 81)
             })
 
+    def test_10_hardware_config_and_scan(self):
+        """Verify /api/hardware/config, /api/esp8266/sensors, and /api/hardware/scan."""
+        from unittest.mock import patch, MagicMock
+
+        orig = json.loads(self.client.get("/api/hardware/config").data)
+        try:
+            res = self.client.post("/api/hardware/config", json={
+                "esp32_ip": "172.29.97.201",
+                "esp32_port": 81,
+                "esp8266_ip": "172.29.97.202",
+                "esp8266_port": 80
+            })
+            self.assertEqual(res.status_code, 200)
+            cfg = json.loads(res.data)
+            self.assertEqual(cfg["esp32_cam"]["ip"], "172.29.97.201")
+            self.assertEqual(cfg["esp8266"]["ip"], "172.29.97.202")
+
+            # Prepare dummy JPEG bytes for mocked ESP32-CAM /capture
+            img = Image.new("RGB", (160, 120), (180, 40, 40))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG")
+            jpeg_bytes = buf.getvalue()
+
+            def fake_get(url, **kwargs):
+                mock_resp = MagicMock()
+                mock_resp.raise_for_status = MagicMock()
+                if "/sensors" in url:
+                    mock_resp.json.return_value = {"mq2_mv": 780.0, "mq135_mv": 1950.0, "button_triggered": False}
+                elif "/capture" in url:
+                    mock_resp.content = jpeg_bytes
+                else:
+                    mock_resp.json.return_value = {"success": True}
+                return mock_resp
+
+            with patch("app.requests.get", side_effect=fake_get):
+                sens = self.client.get("/api/esp8266/sensors")
+                self.assertEqual(sens.status_code, 200)
+                self.assertEqual(json.loads(sens.data)["mq2_mv"], 780.0)
+
+                scan = self.client.post("/api/hardware/scan", json={"produce_type": "apple"})
+                self.assertEqual(scan.status_code, 200)
+                scan_data = json.loads(scan.data)
+                self.assertEqual(scan_data["status"], "SAFE")
+                self.assertEqual(scan_data["sensor_source"], "esp8266")
+        finally:
+            self.client.post("/api/hardware/config", json={
+                "esp32_ip": orig["esp32_cam"].get("ip", ""),
+                "esp32_port": orig["esp32_cam"].get("stream_port", 81),
+                "esp8266_ip": orig["esp8266"].get("ip", ""),
+                "esp8266_port": orig["esp8266"].get("port", 80)
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

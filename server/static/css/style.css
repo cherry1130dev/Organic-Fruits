@@ -702,6 +702,24 @@ body {
   border: 1px solid var(--border-glass);
 }
 
+.hardware-ip-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-bottom: 0.9rem;
+}
+
+.esp8266-sensor-chip {
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  background: rgba(30, 41, 59, 0.85);
+  padding: 0.28rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-glass);
+  white-space: nowrap;
+}
+
 .esp32-stream-bar {
   display: flex;
   flex-wrap: wrap;

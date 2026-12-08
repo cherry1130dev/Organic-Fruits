@@ -23,6 +23,10 @@ const state = {
   esp32Streaming: false,
   esp32Ip: "",
   esp32Port: 81,
+  esp8266Ip: "",
+  esp8266Port: 80,
+  autoScreenTimer: null,
+  hardwareScanning: false,
   lastAlertId: null
 };
 
@@ -32,14 +36,15 @@ document.addEventListener("DOMContentLoaded", () => {
   initNavigation();
   initGaugeElements();
   loadLatestScan();
-  loadEsp32Config();
+  loadHardwareConfig();
   loadSettings();
   setupEventListeners();
 
-  // Auto-refresh monitor every 2 seconds for near-real-time ESP32-CAM updates
+  // Auto-refresh monitor, hardware config, and ESP8266 live sensor readout every 2s
   setInterval(() => {
     loadLatestScan();
-    loadEsp32Config();
+    loadHardwareConfig();
+    pollEsp8266Sensors();
   }, 2000);
 });
 
@@ -636,36 +641,189 @@ function updateEsp32LinkUI(ip, port) {
   }
 }
 
-async function loadEsp32Config() {
+async function loadHardwareConfig() {
   try {
-    const res = await fetch("/api/esp32/status");
+    const res = await fetch("/api/hardware/config");
     if (!res.ok) return;
     const data = await res.json();
-    const ipInput = document.getElementById("esp32-ip-input");
-    const portInput = document.getElementById("esp32-port-input");
-    if (!ipInput || !portInput) return;
 
-    const serverIp = (data.ip || "").trim();
-    const serverPort = data.stream_port || 81;
-    const fallbackIp = localStorage.getItem("esp32_cam_ip") || "";
-    const resolvedIp = serverIp || fallbackIp;
+    const esp32 = data.esp32_cam || {};
+    const esp8266 = data.esp8266 || {};
 
-    if (resolvedIp && document.activeElement !== ipInput && !ipInput.value.trim()) {
-      ipInput.value = resolvedIp;
-    } else if (serverIp && document.activeElement !== ipInput && serverIp !== state.esp32Ip) {
-      ipInput.value = serverIp;
+    const ip32Input = document.getElementById("esp32-ip-input");
+    const port32Input = document.getElementById("esp32-port-input");
+    const ip8266Input = document.getElementById("esp8266-ip-input");
+    const port8266Input = document.getElementById("esp8266-port-input");
+
+    if (ip32Input && port32Input) {
+      const serverIp32 = (esp32.ip || "").trim();
+      const serverPort32 = esp32.stream_port || 81;
+      const resolved32 = serverIp32 || localStorage.getItem("esp32_cam_ip") || "";
+      if (resolved32 && document.activeElement !== ip32Input && !ip32Input.value.trim()) {
+        ip32Input.value = resolved32;
+      } else if (serverIp32 && document.activeElement !== ip32Input && serverIp32 !== state.esp32Ip) {
+        ip32Input.value = serverIp32;
+      }
+      if (document.activeElement !== port32Input && serverPort32) {
+        port32Input.value = serverPort32;
+      }
+      if (resolved32) {
+        state.esp32Ip = resolved32;
+        state.esp32Port = serverPort32;
+        updateEsp32LinkUI(resolved32, serverPort32);
+      }
     }
-    if (document.activeElement !== portInput && serverPort) {
-      portInput.value = serverPort;
-    }
 
-    if (resolvedIp) {
-      state.esp32Ip = resolvedIp;
-      state.esp32Port = serverPort;
-      updateEsp32LinkUI(resolvedIp, serverPort);
+    if (ip8266Input && port8266Input) {
+      const serverIp8266 = (esp8266.ip || "").trim();
+      const serverPort8266 = esp8266.port || 80;
+      const resolved8266 = serverIp8266 || localStorage.getItem("esp8266_ip") || "";
+      if (resolved8266 && document.activeElement !== ip8266Input && !ip8266Input.value.trim()) {
+        ip8266Input.value = resolved8266;
+      } else if (serverIp8266 && document.activeElement !== ip8266Input && serverIp8266 !== state.esp8266Ip) {
+        ip8266Input.value = serverIp8266;
+      }
+      if (document.activeElement !== port8266Input && serverPort8266) {
+        port8266Input.value = serverPort8266;
+      }
+      if (resolved8266) {
+        state.esp8266Ip = resolved8266;
+        state.esp8266Port = serverPort8266;
+      }
     }
   } catch (err) {
-    console.error("Error fetching ESP32-CAM status:", err);
+    console.error("Error fetching hardware config:", err);
+  }
+}
+
+async function saveHardwareIps(silent = false) {
+  const ip32Input = document.getElementById("esp32-ip-input");
+  const port32Input = document.getElementById("esp32-port-input");
+  const ip8266Input = document.getElementById("esp8266-ip-input");
+  const port8266Input = document.getElementById("esp8266-port-input");
+
+  const parsed32 = parseEsp32Endpoint(ip32Input ? ip32Input.value : "", port32Input ? port32Input.value : 81);
+  const parsed8266 = parseEsp32Endpoint(ip8266Input ? ip8266Input.value : "", port8266Input ? port8266Input.value : 80);
+
+  if (ip32Input) ip32Input.value = parsed32.ip;
+  if (port32Input) port32Input.value = parsed32.port;
+  if (ip8266Input) ip8266Input.value = parsed8266.ip;
+  if (port8266Input) port8266Input.value = parsed8266.port;
+
+  state.esp32Ip = parsed32.ip;
+  state.esp32Port = parsed32.port;
+  state.esp8266Ip = parsed8266.ip;
+  state.esp8266Port = parsed8266.port;
+
+  if (parsed32.ip) localStorage.setItem("esp32_cam_ip", parsed32.ip);
+  if (parsed8266.ip) localStorage.setItem("esp8266_ip", parsed8266.ip);
+  updateEsp32LinkUI(parsed32.ip, parsed32.port);
+
+  try {
+    const res = await fetch("/api/hardware/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        esp32_ip: parsed32.ip,
+        esp32_port: parsed32.port,
+        esp8266_ip: parsed8266.ip,
+        esp8266_port: parsed8266.port
+      })
+    });
+    if (res.ok && !silent) {
+      showToast("Hardware IP addresses saved.", "success");
+      pollEsp8266Sensors();
+    }
+  } catch (err) {
+    if (!silent) showToast("Failed to save hardware IPs", "danger");
+  }
+}
+
+async function pollEsp8266Sensors() {
+  const ip = (document.getElementById("esp8266-ip-input")?.value || state.esp8266Ip || "").trim();
+  const port = parseInt(document.getElementById("esp8266-port-input")?.value || state.esp8266Port || 80, 10);
+  const dot = document.getElementById("esp8266-status-dot");
+  const chip = document.getElementById("esp8266-live-mv");
+
+  if (!ip) {
+    if (dot) dot.className = "esp32-status-dot";
+    if (chip) chip.textContent = "MQ2: -- | MQ135: --";
+    return;
+  }
+
+  try {
+    const res = await fetch(`/api/esp8266/sensors?ip=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`);
+    if (!res.ok) {
+      if (dot) dot.className = "esp32-status-dot error";
+      return;
+    }
+    const data = await res.json();
+    if (dot) dot.className = "esp32-status-dot online";
+    if (chip) {
+      const mq2Text = data.mq2_digital
+        ? `${data.mq2_alert ? "GAS" : "OK"}(${data.mq2_digital})`
+        : `${Math.round(data.mq2_mv || 0)}mV`;
+      chip.textContent = `MQ135: ${Math.round(data.mq135_mv || 0)}mV | MQ2: ${mq2Text}`;
+    }
+    if (data.button_triggered && !state.hardwareScanning) {
+      triggerHardwareScan();
+    }
+  } catch (err) {
+    if (dot) dot.className = "esp32-status-dot error";
+  }
+}
+
+async function triggerHardwareScan() {
+  if (state.hardwareScanning) return;
+  const scanBtn = document.getElementById("btn-hardware-scan");
+  const produce = document.getElementById("sel-produce").value;
+
+  await saveHardwareIps(true);
+
+  if (!state.esp32Ip) {
+    showToast("Enter your ESP32-CAM IP address first.", "warning");
+    document.getElementById("esp32-ip-input")?.focus();
+    return;
+  }
+
+  state.hardwareScanning = true;
+  if (scanBtn) {
+    scanBtn.disabled = true;
+    scanBtn.innerHTML = `<span class="pulse-dot"></span> Screening ESP32 + ESP8266...`;
+  }
+
+  try {
+    const res = await fetch("/api/hardware/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        produce_type: produce,
+        esp32_ip: state.esp32Ip,
+        esp32_port: state.esp32Port,
+        esp8266_ip: state.esp8266Ip,
+        esp8266_port: state.esp8266Port
+      })
+    });
+    const result = await res.json();
+    if (res.ok) {
+      state.currentRecord = result;
+      renderMonitorData(result);
+      showToast(`Hardware scan: ${result.status} (${result.risk_score}%)`,
+        result.status === "SAFE" ? "success" : (result.status === "MODERATE" ? "warning" : "danger"));
+      if (result.status === "UNSAFE") {
+        playAlertTone("unsafe");
+      }
+    } else {
+      showToast(result.message || "Hardware scan failed", "danger");
+    }
+  } catch (err) {
+    showToast("Hardware scan request failed", "danger");
+  } finally {
+    state.hardwareScanning = false;
+    if (scanBtn) {
+      scanBtn.disabled = false;
+      scanBtn.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg> 📡 Screen Hardware (ESP32 + ESP8266)`;
+    }
   }
 }
 
@@ -914,6 +1072,43 @@ function setupEventListeners() {
       if (e.key === "Enter") {
         e.preventDefault();
         startEsp32Stream();
+      }
+    });
+  }
+
+  const btnSaveIps = document.getElementById("btn-save-ips");
+  if (btnSaveIps) {
+    btnSaveIps.addEventListener("click", () => saveHardwareIps(false));
+  }
+
+  const esp8266IpInput = document.getElementById("esp8266-ip-input");
+  if (esp8266IpInput) {
+    esp8266IpInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveHardwareIps(false);
+      }
+    });
+  }
+
+  const btnHardwareScan = document.getElementById("btn-hardware-scan");
+  if (btnHardwareScan) {
+    btnHardwareScan.addEventListener("click", triggerHardwareScan);
+  }
+
+  const chkAutoScreen = document.getElementById("chk-auto-screen");
+  if (chkAutoScreen) {
+    chkAutoScreen.addEventListener("change", (e) => {
+      if (state.autoScreenTimer) {
+        clearInterval(state.autoScreenTimer);
+        state.autoScreenTimer = null;
+      }
+      if (e.target.checked) {
+        triggerHardwareScan();
+        state.autoScreenTimer = setInterval(triggerHardwareScan, 15000);
+        showToast("Auto-screening enabled (every 15s).", "info");
+      } else {
+        showToast("Auto-screening stopped.", "info");
       }
     });
   }

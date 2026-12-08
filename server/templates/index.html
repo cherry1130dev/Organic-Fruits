@@ -168,6 +168,19 @@
 
             <!-- Webcam Snapshot and Manual Scan Action Buttons -->
             <div style="display: flex; flex-direction: column; gap: 0.65rem; margin-top: 1.25rem;">
+              <button id="btn-hardware-scan" class="btn-primary" style="background: linear-gradient(135deg, #10b981, #059669); box-shadow: 0 4px 15px rgba(16, 185, 129, 0.35);">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+                📡 Screen Hardware (ESP32 + ESP8266)
+              </button>
+
+              <div class="toggle-switch-wrap" style="margin: 0.15rem 0; padding: 0.45rem 0.75rem; background: rgba(15,23,42,0.55); border-radius: 8px; border: 1px solid var(--border-glass);">
+                <span style="font-size: 0.8rem; font-weight: 500;">Auto-Screen Hardware (15s)</span>
+                <label class="switch">
+                  <input type="checkbox" id="chk-auto-screen">
+                  <span class="slider"></span>
+                </label>
+              </div>
+
               <button id="btn-webcam-snap" class="btn-primary" style="background: linear-gradient(135deg, #06b6d4, #0284c7); box-shadow: 0 4px 15px rgba(6, 182, 212, 0.35);">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                 📸 Snap Laptop Webcam & Analyze
@@ -281,18 +294,34 @@
               </div>
             </div>
 
-            <!-- ESP32-CAM Stream IP Bar -->
-            <div class="esp32-stream-bar">
-              <div class="esp32-ip-group">
-                <span class="esp32-status-dot" id="esp32-stream-dot" title="ESP32-CAM Stream Status"></span>
-                <label for="esp32-ip-input" class="esp32-ip-label">ESP32-CAM IP:</label>
-                <input type="text" id="esp32-ip-input" class="custom-input esp32-ip-input" placeholder="e.g. 172.29.97.xxx" autocomplete="off">
-                <span class="esp32-colon">:</span>
-                <input type="number" id="esp32-port-input" class="custom-input esp32-port-input" value="81" min="1" max="65535" title="Stream Port">
+            <!-- ESP32-CAM Stream & ESP8266 Sensor Node IP Bar -->
+            <div class="hardware-ip-stack">
+              <div class="esp32-stream-bar" style="margin-bottom: 0;">
+                <div class="esp32-ip-group">
+                  <span class="esp32-status-dot" id="esp32-stream-dot" title="ESP32-CAM Stream Status"></span>
+                  <label for="esp32-ip-input" class="esp32-ip-label">ESP32-CAM IP:</label>
+                  <input type="text" id="esp32-ip-input" class="custom-input esp32-ip-input" placeholder="e.g. 172.29.97.xxx" autocomplete="off">
+                  <span class="esp32-colon">:</span>
+                  <input type="number" id="esp32-port-input" class="custom-input esp32-port-input" value="81" min="1" max="65535" title="Stream Port">
+                </div>
+                <div class="esp32-stream-actions">
+                  <button id="btn-connect-esp32" class="btn-secondary btn-compact" type="button">▶ Start Stream</button>
+                  <a id="esp32-direct-link" href="#" target="_blank" rel="noopener" class="esp32-url-link" style="display: none;">Open Stream ↗</a>
+                </div>
               </div>
-              <div class="esp32-stream-actions">
-                <button id="btn-connect-esp32" class="btn-secondary btn-compact" type="button">▶ Start Stream</button>
-                <a id="esp32-direct-link" href="#" target="_blank" rel="noopener" class="esp32-url-link" style="display: none;">Open Stream ↗</a>
+
+              <div class="esp32-stream-bar" style="margin-bottom: 0;">
+                <div class="esp32-ip-group">
+                  <span class="esp32-status-dot" id="esp8266-status-dot" title="ESP8266 Sensor + LCD Node Status"></span>
+                  <label for="esp8266-ip-input" class="esp32-ip-label">ESP8266 IP:</label>
+                  <input type="text" id="esp8266-ip-input" class="custom-input esp32-ip-input" placeholder="e.g. 172.29.97.yyy" autocomplete="off">
+                  <span class="esp32-colon">:</span>
+                  <input type="number" id="esp8266-port-input" class="custom-input esp32-port-input" value="80" min="1" max="65535" title="ESP8266 HTTP Port">
+                </div>
+                <div class="esp32-stream-actions">
+                  <span id="esp8266-live-mv" class="esp8266-sensor-chip">MQ2: -- | MQ135: --</span>
+                  <button id="btn-save-ips" class="btn-secondary btn-compact" type="button">💾 Save IPs</button>
+                </div>
               </div>
             </div>
 

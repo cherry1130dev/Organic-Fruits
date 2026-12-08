@@ -57,11 +57,18 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 DB_PATH = os.path.join(SERVER_DIR, app_config["database"].get("sqlite_path", "data/pesticide_history.db"))
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
-# Runtime tracking for ESP32-CAM IP & Live MJPEG stream
+# Runtime tracking for ESP32-CAM (Stream) and ESP8266 (Sensors + LCD + Buzzer)
 _esp32_cfg = app_config.get("esp32_cam", {})
 esp32_stream_state = {
     "ip": str(_esp32_cfg.get("ip", "")).strip(),
     "stream_port": int(_esp32_cfg.get("stream_port", 81)),
+    "last_seen": None
+}
+
+_esp8266_cfg = app_config.get("esp8266", {})
+esp8266_state = {
+    "ip": str(_esp8266_cfg.get("ip", "")).strip(),
+    "port": int(_esp8266_cfg.get("port", 80)),
     "last_seen": None
 }
 
@@ -84,6 +91,24 @@ def update_esp32_cam_config(ip_addr, stream_port=None, persist=True):
             yaml.safe_dump(cfg, f, default_flow_style=False)
 
 
+def update_esp8266_config(ip_addr, port=None, persist=True):
+    """Store ESP8266 IP/port in memory and optionally persist to config.yaml."""
+    clean_ip = str(ip_addr or "").strip()
+    port_val = int(port) if port else esp8266_state["port"]
+    changed = (clean_ip != esp8266_state["ip"]) or (port_val != esp8266_state["port"])
+    esp8266_state["ip"] = clean_ip
+    esp8266_state["port"] = port_val
+    esp8266_state["last_seen"] = datetime.datetime.now().isoformat()
+
+    if persist and changed:
+        cfg = load_app_config()
+        cfg.setdefault("esp8266", {})
+        cfg["esp8266"]["ip"] = clean_ip
+        cfg["esp8266"]["port"] = port_val
+        with open(CONFIG_PATH, "w") as f:
+            yaml.safe_dump(cfg, f, default_flow_style=False)
+
+
 def get_esp32_stream_info():
     """Build ESP32-CAM stream status payload."""
     ip_val = esp32_stream_state.get("ip", "")
@@ -96,6 +121,19 @@ def get_esp32_stream_info():
         "stream_url": stream_url,
         "capture_url": capture_url,
         "last_seen": esp32_stream_state.get("last_seen")
+    }
+
+
+def get_esp8266_info():
+    """Build ESP8266 sensor/LCD node status payload."""
+    ip_val = esp8266_state.get("ip", "")
+    port_val = esp8266_state.get("port", 80)
+    return {
+        "ip": ip_val,
+        "port": port_val,
+        "sensors_url": f"http://{ip_val}:{port_val}/sensors" if ip_val else "",
+        "verdict_url": f"http://{ip_val}:{port_val}/verdict" if ip_val else "",
+        "last_seen": esp8266_state.get("last_seen")
     }
 
 
@@ -213,6 +251,87 @@ def health_check():
     }), 200
 
 
+def _run_analysis_pipeline(mq2_val, mq135_val, pil_img, img_save_name, produce_type):
+    """Shared multimodal prediction, heatmap saving, DB persistence, and alert dispatch."""
+    predictor = get_predictor()
+    prediction = predictor.predict(
+        mq2_raw=mq2_val,
+        mq135_raw=mq135_val,
+        image_input=pil_img,
+        produce_type=produce_type
+    )
+
+    heatmap_save_name = f"heatmap_{img_save_name}"
+    heatmap_path = os.path.join(UPLOAD_DIR, heatmap_save_name)
+    prediction["heatmap_image"].save(heatmap_path, "JPEG", quality=90)
+
+    risk_score = prediction["risk_score"]
+    if risk_score <= 35.0:
+        risk_level = "LOW"
+    elif risk_score <= 68.0:
+        risk_level = "ELEVATED"
+    else:
+        risk_level = "CRITICAL"
+
+    now_iso = datetime.datetime.now().isoformat()
+
+    result = {
+        "status": prediction["status"],
+        "verdict_badge": prediction["verdict_badge"],
+        "risk_score": risk_score,
+        "confidence": prediction["confidence"],
+        "pesticide_risk_level": risk_level,
+        "action_recommendation": prediction["action_recommendation"],
+        "produce_type": prediction["produce_type"],
+        "timestamp": now_iso,
+        "sensor_readings": prediction["sensor_readings"],
+        "visual_metrics": prediction["visual_metrics"],
+        "probabilities": prediction["probabilities"],
+        "image_url": f"/api/images/{img_save_name}",
+        "heatmap_url": f"/api/images/{heatmap_save_name}"
+    }
+
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO pesticide_scans (
+                timestamp, produce_type, status, verdict_badge, risk_score, confidence,
+                pesticide_risk_level, action_recommendation, v_mq2, v_mq135,
+                ppm_mq2, ppm_mq135, ratio_mq2, ratio_mq135, powder_ratio, copper_ratio,
+                sulfur_ratio, total_residue_ratio, spot_score, surface_cleanliness,
+                image_filename, heatmap_filename
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            now_iso,
+            result["produce_type"],
+            result["status"],
+            result["verdict_badge"],
+            result["risk_score"],
+            result["confidence"],
+            result["pesticide_risk_level"],
+            result["action_recommendation"],
+            prediction["sensor_readings"]["mq2_voltage"],
+            prediction["sensor_readings"]["mq135_voltage"],
+            prediction["sensor_readings"]["mq2_ppm"],
+            prediction["sensor_readings"]["mq135_ppm"],
+            prediction["sensor_readings"]["mq2_ratio"],
+            prediction["sensor_readings"]["mq135_ratio"],
+            prediction["visual_metrics"]["powder_residue_ratio"],
+            prediction["visual_metrics"]["copper_fungicide_ratio"],
+            prediction["visual_metrics"]["sulfur_dust_ratio"],
+            prediction["visual_metrics"]["total_residue_ratio"],
+            prediction["visual_metrics"]["spot_texture_score"],
+            prediction["visual_metrics"]["surface_cleanliness"],
+            img_save_name,
+            heatmap_save_name
+        ))
+        conn.commit()
+
+    if result["status"] in ["UNSAFE", "MODERATE"]:
+        threading.Thread(target=send_telegram_alert, args=(result,), daemon=True).start()
+
+    return result
+
+
 @app.route("/api/analyze", methods=["POST"])
 def analyze_sample():
     """
@@ -224,7 +343,6 @@ def analyze_sample():
     - image: JPEG/PNG image binary (optional, fallback to default visual inspection)
     """
     try:
-        cfg = load_app_config()
         # Parse sensor inputs
         mq2_val = request.form.get("mq2_raw", request.form.get("mq2_ppm", 1.0))
         mq135_val = request.form.get("mq135_raw", request.form.get("mq135_ppm", 1.8))
@@ -257,88 +375,7 @@ def analyze_sample():
             pil_img = Image.new("RGB", (320, 240), (45, 52, 58))
             pil_img.save(img_path, "JPEG")
 
-        # Run Multimodal Inference
-        predictor = get_predictor()
-        prediction = predictor.predict(
-            mq2_raw=mq2_val,
-            mq135_raw=mq135_val,
-            image_input=pil_img,
-            produce_type=produce_type
-        )
-
-        # Save residue heatmap overlay
-        heatmap_save_name = f"heatmap_{img_save_name}"
-        heatmap_path = os.path.join(UPLOAD_DIR, heatmap_save_name)
-        prediction["heatmap_image"].save(heatmap_path, "JPEG", quality=90)
-
-        # Determine pesticide risk classification
-        risk_score = prediction["risk_score"]
-        if risk_score <= 35.0:
-            risk_level = "LOW"
-        elif risk_score <= 68.0:
-            risk_level = "ELEVATED"
-        else:
-            risk_level = "CRITICAL"
-
-        now_iso = datetime.datetime.now().isoformat()
-        
-        # Build comprehensive response
-        result = {
-            "status": prediction["status"],
-            "verdict_badge": prediction["verdict_badge"],
-            "risk_score": risk_score,
-            "confidence": prediction["confidence"],
-            "pesticide_risk_level": risk_level,
-            "action_recommendation": prediction["action_recommendation"],
-            "produce_type": prediction["produce_type"],
-            "timestamp": now_iso,
-            "sensor_readings": prediction["sensor_readings"],
-            "visual_metrics": prediction["visual_metrics"],
-            "probabilities": prediction["probabilities"],
-            "image_url": f"/api/images/{img_save_name}",
-            "heatmap_url": f"/api/images/{heatmap_save_name}"
-        }
-
-        # Store in SQLite Database
-        with get_db() as conn:
-            conn.execute("""
-                INSERT INTO pesticide_scans (
-                    timestamp, produce_type, status, verdict_badge, risk_score, confidence,
-                    pesticide_risk_level, action_recommendation, v_mq2, v_mq135,
-                    ppm_mq2, ppm_mq135, ratio_mq2, ratio_mq135, powder_ratio, copper_ratio,
-                    sulfur_ratio, total_residue_ratio, spot_score, surface_cleanliness,
-                    image_filename, heatmap_filename
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                now_iso,
-                result["produce_type"],
-                result["status"],
-                result["verdict_badge"],
-                result["risk_score"],
-                result["confidence"],
-                result["pesticide_risk_level"],
-                result["action_recommendation"],
-                prediction["sensor_readings"]["mq2_voltage"],
-                prediction["sensor_readings"]["mq135_voltage"],
-                prediction["sensor_readings"]["mq2_ppm"],
-                prediction["sensor_readings"]["mq135_ppm"],
-                prediction["sensor_readings"]["mq2_ratio"],
-                prediction["sensor_readings"]["mq135_ratio"],
-                prediction["visual_metrics"]["powder_residue_ratio"],
-                prediction["visual_metrics"]["copper_fungicide_ratio"],
-                prediction["visual_metrics"]["sulfur_dust_ratio"],
-                prediction["visual_metrics"]["total_residue_ratio"],
-                prediction["visual_metrics"]["spot_texture_score"],
-                prediction["visual_metrics"]["surface_cleanliness"],
-                img_save_name,
-                heatmap_save_name
-            ))
-            conn.commit()
-
-        # Trigger Telegram Alert asynchronously so ESP32-CAM response never blocks
-        if result["status"] in ["UNSAFE", "MODERATE"]:
-            threading.Thread(target=send_telegram_alert, args=(result,), daemon=True).start()
-
+        result = _run_analysis_pipeline(mq2_val, mq135_val, pil_img, img_save_name, produce_type)
         return jsonify(result), 200
 
     except Exception as e:
@@ -596,6 +633,154 @@ def save_esp32_config():
 
     update_esp32_cam_config(ip_addr, stream_port)
     return jsonify({"success": True, **get_esp32_stream_info()}), 200
+
+
+@app.route("/api/hardware/config", methods=["GET", "POST"])
+def hardware_config():
+    """Get or update both ESP32-CAM and ESP8266 IP/port settings directly from dashboard."""
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        if "esp32_ip" in data or "esp32_port" in data:
+            esp32_ip = str(data.get("esp32_ip", esp32_stream_state["ip"])).strip()
+            try:
+                esp32_port = int(data.get("esp32_port", esp32_stream_state["stream_port"]))
+            except (TypeError, ValueError):
+                return jsonify({"success": False, "message": "Invalid ESP32-CAM port"}), 400
+            if not (1 <= esp32_port <= 65535):
+                return jsonify({"success": False, "message": "ESP32-CAM port must be 1-65535"}), 400
+            update_esp32_cam_config(esp32_ip, esp32_port)
+
+        if "esp8266_ip" in data or "esp8266_port" in data:
+            esp8266_ip = str(data.get("esp8266_ip", esp8266_state["ip"])).strip()
+            try:
+                esp8266_port = int(data.get("esp8266_port", esp8266_state["port"]))
+            except (TypeError, ValueError):
+                return jsonify({"success": False, "message": "Invalid ESP8266 port"}), 400
+            if not (1 <= esp8266_port <= 65535):
+                return jsonify({"success": False, "message": "ESP8266 port must be 1-65535"}), 400
+            update_esp8266_config(esp8266_ip, esp8266_port)
+
+        return jsonify({
+            "success": True,
+            "esp32_cam": get_esp32_stream_info(),
+            "esp8266": get_esp8266_info()
+        }), 200
+
+    return jsonify({
+        "esp32_cam": get_esp32_stream_info(),
+        "esp8266": get_esp8266_info()
+    }), 200
+
+
+@app.route("/api/esp8266/sensors", methods=["GET"])
+def proxy_esp8266_sensors():
+    """Fetch live MQ-2 & MQ-135 voltages from the configured ESP8266 node."""
+    ip_addr = str(request.args.get("ip") or esp8266_state["ip"]).strip()
+    try:
+        port_val = int(request.args.get("port") or esp8266_state["port"])
+    except (TypeError, ValueError):
+        port_val = 80
+
+    if not ip_addr:
+        return jsonify({"reachable": False, "message": "ESP8266 IP not configured"}), 400
+
+    try:
+        resp = requests.get(f"http://{ip_addr}:{port_val}/sensors", timeout=2.5)
+        resp.raise_for_status()
+        payload = resp.json()
+        payload["reachable"] = True
+        esp8266_state["last_seen"] = datetime.datetime.now().isoformat()
+        return jsonify(payload), 200
+    except Exception as e:
+        return jsonify({"reachable": False, "message": str(e)}), 502
+
+
+@app.route("/api/hardware/scan", methods=["POST"])
+def hardware_orchestrated_scan():
+    """
+    Pull live MQ-2/MQ-135 voltages from ESP8266 and snapshot from ESP32-CAM,
+    run multimodal ML screening, and push verdict back to ESP8266 LCD & Buzzer.
+    """
+    data = request.get_json(silent=True) or {}
+    produce_type = str(data.get("produce_type", "Apple")).strip().lower()
+
+    esp32_ip = str(data.get("esp32_ip") or esp32_stream_state["ip"]).strip()
+    esp32_port = int(data.get("esp32_port") or esp32_stream_state["stream_port"])
+    esp8266_ip = str(data.get("esp8266_ip") or esp8266_state["ip"]).strip()
+    esp8266_port = int(data.get("esp8266_port") or esp8266_state["port"])
+
+    if esp32_ip:
+        update_esp32_cam_config(esp32_ip, esp32_port)
+    if esp8266_ip:
+        update_esp8266_config(esp8266_ip, esp8266_port)
+
+    # 1. Fetch MQ-2 & MQ-135 sensor voltages from ESP8266 (or clean fallback if not set)
+    mq2_mv = None
+    mq135_mv = None
+    sensor_source = "esp8266"
+    if esp8266_ip:
+        try:
+            s_resp = requests.get(f"http://{esp8266_ip}:{esp8266_port}/sensors", timeout=4)
+            s_resp.raise_for_status()
+            s_json = s_resp.json()
+            mq2_mv = float(s_json.get("mq2_mv", 850.0))
+            mq135_mv = float(s_json.get("mq135_mv", 1900.0))
+        except Exception as e:
+            return jsonify({
+                "error": "ESP8266 unreachable",
+                "message": f"Could not read sensors from ESP8266 ({esp8266_ip}:{esp8266_port}): {e}"
+            }), 502
+    else:
+        sensor_source = "baseline_default"
+        mq2_mv = 850.0
+        mq135_mv = 1900.0
+
+    # 2. Capture frame from ESP32-CAM /capture
+    if not esp32_ip:
+        return jsonify({
+            "error": "ESP32-CAM IP missing",
+            "message": "Enter the ESP32-CAM IP address in the dashboard first."
+        }), 400
+
+    try:
+        c_resp = requests.get(f"http://{esp32_ip}:{esp32_port}/capture", timeout=6)
+        c_resp.raise_for_status()
+        img_bytes = c_resp.content
+        pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    except Exception as e:
+        return jsonify({
+            "error": "ESP32-CAM unreachable",
+            "message": f"Could not capture photo from ESP32-CAM ({esp32_ip}:{esp32_port}/capture): {e}"
+        }), 502
+
+    timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+    img_save_name = f"scan_{timestamp_str}_{produce_type}_esp32.jpg"
+    img_path = os.path.join(UPLOAD_DIR, img_save_name)
+    pil_img.save(img_path, "JPEG", quality=92)
+
+    # 3. Run Multimodal ML Analysis
+    result = _run_analysis_pipeline(mq2_mv, mq135_mv, pil_img, img_save_name, produce_type)
+    result["sensor_source"] = sensor_source
+
+    # 4. Push verdict to ESP8266 LCD + Buzzer asynchronously/non-blocking
+    if esp8266_ip:
+        def notify_esp8266():
+            try:
+                requests.get(
+                    f"http://{esp8266_ip}:{esp8266_port}/verdict",
+                    params={
+                        "status": result["status"],
+                        "risk": f"{result['risk_score']:.1f}",
+                        "conf": f"{result['confidence']:.0f}",
+                        "produce": result["produce_type"]
+                    },
+                    timeout=3
+                )
+            except Exception:
+                pass
+        threading.Thread(target=notify_esp8266, daemon=True).start()
+
+    return jsonify(result), 200
 
 
 @app.route("/api/images/<path:filename>")
